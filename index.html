@@ -1,0 +1,528 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Flappy Bird</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root{
+    color-scheme: dark;
+  }
+  html, body{
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #0d1b2e;
+    touch-action: none;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    overscroll-behavior: none;
+  }
+  #game-container{
+    position: fixed;
+    inset: 0;
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+    padding-left: env(safe-area-inset-left);
+    padding-right: env(safe-area-inset-right);
+    box-sizing: border-box;
+    background: #0d1b2e;
+  }
+  #canvas{
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<div id="game-container">
+  <canvas id="canvas"></canvas>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  // ---------------------------------------------------------------------
+  // Telegram WebApp integration
+  // ---------------------------------------------------------------------
+  var tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+  if (tg) {
+    try {
+      tg.ready();
+      tg.expand();
+      tg.setBackgroundColor && tg.setBackgroundColor("#70c5ce");
+      tg.setHeaderColor && tg.setHeaderColor("#70c5ce");
+      tg.disableVerticalSwipes && tg.disableVerticalSwipes();
+      tg.MainButton.hide();
+    } catch (e) { /* older client, ignore */ }
+  }
+
+  // ---------------------------------------------------------------------
+  // Canvas / responsive setup — adapts to any screen size & pixel ratio
+  // ---------------------------------------------------------------------
+  var canvas = document.getElementById("canvas");
+  var ctx = canvas.getContext("2d");
+
+  var W = 0, H = 0, DPR = 1;
+  var SCALE = 1; // world scale factor derived from screen height
+
+  function resize() {
+    var vv = window.visualViewport;
+    var cssW = vv ? vv.width : window.innerWidth;
+    var cssH = vv ? vv.height : window.innerHeight;
+
+    DPR = window.devicePixelRatio || 1;
+    W = cssW;
+    H = cssH;
+
+    canvas.width = Math.round(W * DPR);
+    canvas.height = Math.round(H * DPR);
+    canvas.style.width = W + "px";
+    canvas.style.height = H + "px";
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+    // Reference design height of 700; scale everything relative to it so
+    // gameplay feels consistent on phones, tablets and any aspect ratio.
+    SCALE = H / 700;
+
+    recomputeConstants();
+  }
+
+  // ---------------------------------------------------------------------
+  // Game constants (recomputed on resize so they scale with screen size)
+  // ---------------------------------------------------------------------
+  var GRAVITY, FLAP_VELOCITY, PIPE_SPEED, PIPE_GAP, PIPE_WIDTH, PIPE_INTERVAL;
+  var BIRD_RADIUS, BIRD_X, GROUND_HEIGHT, MAX_ROTATION_DOWN, MAX_ROTATION_UP;
+
+  function recomputeConstants() {
+    GRAVITY = 1500 * SCALE;          // px/s^2
+    FLAP_VELOCITY = -430 * SCALE;    // px/s
+    PIPE_SPEED = 170 * SCALE;        // px/s
+    PIPE_GAP = 200 * SCALE;
+    PIPE_WIDTH = 78 * SCALE;
+    PIPE_INTERVAL = 1450;            // ms between pipes (time-based, not affected by Hz)
+    BIRD_RADIUS = 18 * SCALE;
+    BIRD_X = W * 0.3;
+    GROUND_HEIGHT = 90 * SCALE;
+    MAX_ROTATION_DOWN = 0.9;
+    MAX_ROTATION_UP = -0.5;
+  }
+
+  window.addEventListener("resize", resize);
+  window.addEventListener("orientationchange", function () { setTimeout(resize, 100); });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", resize);
+  }
+  resize();
+
+  // ---------------------------------------------------------------------
+  // Colors — dark navy blue pipes, yellow bird
+  // ---------------------------------------------------------------------
+  var COLORS = {
+    skyTop: "#4ec0e9",
+    skyBottom: "#8fe0f0",
+    cloud: "rgba(255,255,255,0.75)",
+    ground: "#ded895",
+    groundStripe: "#c9bd6f",
+    pipeBody: "#152a52",
+    pipeBodyLight: "#1f3d75",
+    pipeCap: "#0e1f42",
+    pipeHighlight: "#3a5ea3",
+    bird: "#ffcc33",
+    birdShade: "#f0a500",
+    birdBelly: "#fff3c4",
+    beak: "#ff8c1a",
+    eyeWhite: "#ffffff",
+    eyePupil: "#1a1a1a",
+    textShadow: "rgba(0,0,0,0.35)"
+  };
+
+  // ---------------------------------------------------------------------
+  // Game state
+  // ---------------------------------------------------------------------
+  var STATE_READY = "ready";
+  var STATE_PLAYING = "playing";
+  var STATE_GAMEOVER = "gameover";
+
+  var state = STATE_READY;
+  var bird, pipes, score, best, elapsedSincePipe, groundOffset, cloudOffset, flapAnim;
+
+  var BEST_KEY = "flappy_best_score";
+  function loadBest() {
+    try { return parseInt(localStorage.getItem(BEST_KEY) || "0", 10) || 0; }
+    catch (e) { return 0; }
+  }
+  function saveBest(v) {
+    try { localStorage.setItem(BEST_KEY, String(v)); } catch (e) { /* ignore */ }
+  }
+
+  function resetGame() {
+    bird = {
+      y: H / 2,
+      vy: 0,
+      rotation: 0
+    };
+    pipes = [];
+    score = 0;
+    elapsedSincePipe = PIPE_INTERVAL; // spawn first pipe immediately-ish
+    groundOffset = 0;
+    cloudOffset = 0;
+    flapAnim = 0;
+    state = STATE_READY;
+    if (tg) tg.MainButton.hide();
+  }
+
+  function spawnPipe() {
+    var minY = 90 * SCALE;
+    var maxY = H - GROUND_HEIGHT - PIPE_GAP - 90 * SCALE;
+    var gapY = minY + Math.random() * Math.max(10, (maxY - minY));
+    pipes.push({ x: W + PIPE_WIDTH, gapY: gapY, passed: false });
+  }
+
+  function flap() {
+    if (state === STATE_READY) {
+      state = STATE_PLAYING;
+      bird.vy = FLAP_VELOCITY;
+      flapAnim = 1;
+    } else if (state === STATE_PLAYING) {
+      bird.vy = FLAP_VELOCITY;
+      flapAnim = 1;
+    } else if (state === STATE_GAMEOVER) {
+      resetGame();
+    }
+  }
+
+  function gameOver() {
+    if (state === STATE_GAMEOVER) return;
+    state = STATE_GAMEOVER;
+    if (score > best) {
+      best = score;
+      saveBest(best);
+    }
+    if (tg) {
+      try {
+        tg.HapticFeedback && tg.HapticFeedback.notificationOccurred("error");
+      } catch (e) {}
+      tg.MainButton.setText("Отправить результат: " + score);
+      tg.MainButton.show();
+      tg.MainButton.offClick(sendScoreToBot);
+      tg.MainButton.onClick(sendScoreToBot);
+    }
+  }
+
+  function sendScoreToBot() {
+    if (!tg) return;
+    try {
+      tg.sendData(JSON.stringify({ score: score }));
+    } catch (e) { /* ignore */ }
+  }
+
+  // ---------------------------------------------------------------------
+  // Input — pointer, touch, keyboard (works on mobile & desktop)
+  // ---------------------------------------------------------------------
+  function onPress(e) {
+    if (e) e.preventDefault();
+    flap();
+  }
+  canvas.addEventListener("pointerdown", onPress, { passive: false });
+  canvas.addEventListener("touchstart", onPress, { passive: false });
+  window.addEventListener("keydown", function (e) {
+    if (e.code === "Space" || e.code === "ArrowUp") {
+      e.preventDefault();
+      flap();
+    }
+  });
+
+  // ---------------------------------------------------------------------
+  // Update — physics uses real elapsed time (dt), so gameplay speed is
+  // identical on 60Hz, 90Hz, 120Hz, 144Hz displays or any refresh rate.
+  // ---------------------------------------------------------------------
+  function update(dt) {
+    cloudOffset -= dt * 12 * SCALE;
+    groundOffset -= dt * PIPE_SPEED;
+
+    if (state !== STATE_PLAYING) {
+      // gentle idle bob on ready screen
+      bird.y = H / 2 + Math.sin(Date.now() / 300) * 8 * SCALE;
+      return;
+    }
+
+    bird.vy += GRAVITY * dt;
+    bird.y += bird.vy * dt;
+
+    if (bird.vy < 0) {
+      bird.rotation = Math.max(MAX_ROTATION_UP, bird.rotation - dt * 10);
+    } else {
+      bird.rotation = Math.min(MAX_ROTATION_DOWN, bird.rotation + dt * 4);
+    }
+
+    if (flapAnim > 0) flapAnim = Math.max(0, flapAnim - dt * 3);
+
+    elapsedSincePipe += dt * 1000;
+    if (elapsedSincePipe >= PIPE_INTERVAL) {
+      elapsedSincePipe = 0;
+      spawnPipe();
+    }
+
+    for (var i = pipes.length - 1; i >= 0; i--) {
+      var p = pipes[i];
+      p.x -= PIPE_SPEED * dt;
+
+      if (!p.passed && p.x + PIPE_WIDTH < BIRD_X - BIRD_RADIUS) {
+        p.passed = true;
+        score++;
+        if (tg && tg.HapticFeedback) {
+          try { tg.HapticFeedback.impactOccurred("light"); } catch (e) {}
+        }
+      }
+      if (p.x < -PIPE_WIDTH) {
+        pipes.splice(i, 1);
+      }
+    }
+
+    // Collisions: ground / ceiling
+    if (bird.y + BIRD_RADIUS >= H - GROUND_HEIGHT) {
+      bird.y = H - GROUND_HEIGHT - BIRD_RADIUS;
+      gameOver();
+    }
+    if (bird.y - BIRD_RADIUS <= 0) {
+      bird.y = BIRD_RADIUS;
+      bird.vy = 0;
+    }
+
+    // Collisions: pipes
+    for (i = 0; i < pipes.length; i++) {
+      var pp = pipes[i];
+      var withinX = BIRD_X + BIRD_RADIUS > pp.x && BIRD_X - BIRD_RADIUS < pp.x + PIPE_WIDTH;
+      if (withinX) {
+        var gapTop = pp.gapY;
+        var gapBottom = pp.gapY + PIPE_GAP;
+        if (bird.y - BIRD_RADIUS < gapTop || bird.y + BIRD_RADIUS > gapBottom) {
+          gameOver();
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Drawing
+  // ---------------------------------------------------------------------
+  function drawBackground() {
+    var g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, COLORS.skyTop);
+    g.addColorStop(1, COLORS.skyBottom);
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+
+    // clouds (simple parallax circles)
+    ctx.fillStyle = COLORS.cloud;
+    var cw = 90 * SCALE;
+    var normalized = ((cloudOffset % (cw * 3)) + cw * 3) % (cw * 3);
+    for (var i = -1; i < Math.ceil(W / (cw * 3)) + 1; i++) {
+      var cx = i * cw * 3 + normalized;
+      var cy = 90 * SCALE + (i % 2) * 40 * SCALE;
+      drawCloud(cx, cy, cw);
+    }
+  }
+
+  function drawCloud(x, y, w) {
+    var r = w * 0.22;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.arc(x + r * 1.1, y - r * 0.4, r * 0.8, 0, Math.PI * 2);
+    ctx.arc(x + r * 2.1, y, r * 0.9, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawPipe(p) {
+    var gapTop = p.gapY;
+    var gapBottom = p.gapY + PIPE_GAP;
+    var capH = 26 * SCALE;
+    var capOverhang = 6 * SCALE;
+
+    // top pipe
+    drawPipeSegment(p.x, 0, PIPE_WIDTH, gapTop, capH, capOverhang, true);
+    // bottom pipe
+    drawPipeSegment(p.x, gapBottom, PIPE_WIDTH, H - GROUND_HEIGHT - gapBottom, capH, capOverhang, false);
+  }
+
+  function drawPipeSegment(x, y, w, h, capH, overhang, isTop) {
+    if (h <= 0) return;
+    var bodyY = isTop ? y : y + capH;
+    var bodyH = isTop ? h - capH : h - capH;
+    if (bodyH < 0) bodyH = 0;
+
+    // body gradient for subtle depth
+    var g = ctx.createLinearGradient(x, 0, x + w, 0);
+    g.addColorStop(0, COLORS.pipeCap);
+    g.addColorStop(0.15, COLORS.pipeBody);
+    g.addColorStop(0.55, COLORS.pipeBodyLight);
+    g.addColorStop(0.85, COLORS.pipeBody);
+    g.addColorStop(1, COLORS.pipeCap);
+
+    ctx.fillStyle = g;
+    ctx.fillRect(x, bodyY, w, bodyH);
+
+    // cap
+    var capY = isTop ? y + h - capH : y;
+    ctx.fillStyle = COLORS.pipeCap;
+    ctx.fillRect(x - overhang, capY, w + overhang * 2, capH);
+    ctx.fillStyle = COLORS.pipeHighlight;
+    ctx.fillRect(x - overhang, capY, (w + overhang * 2) * 0.18, capH);
+
+    // border
+    ctx.strokeStyle = "rgba(0,0,0,0.35)";
+    ctx.lineWidth = Math.max(1, 2 * SCALE);
+    ctx.strokeRect(x - overhang, capY, w + overhang * 2, capH);
+    ctx.strokeRect(x, bodyY, w, bodyH);
+  }
+
+  function drawGround() {
+    var y = H - GROUND_HEIGHT;
+    ctx.fillStyle = COLORS.ground;
+    ctx.fillRect(0, y, W, GROUND_HEIGHT);
+
+    ctx.fillStyle = COLORS.groundStripe;
+    var stripeW = 40 * SCALE;
+    var offset = ((groundOffset % stripeW) + stripeW) % stripeW;
+    for (var x = -stripeW + offset; x < W; x += stripeW) {
+      ctx.fillRect(x, y, stripeW * 0.5, 10 * SCALE);
+    }
+    ctx.fillStyle = "rgba(0,0,0,0.15)";
+    ctx.fillRect(0, y, W, 4 * SCALE);
+  }
+
+  function drawBird() {
+    ctx.save();
+    ctx.translate(BIRD_X, bird.y);
+    ctx.rotate(bird.rotation);
+
+    // wing (flap animation)
+    var wingLift = Math.sin(flapAnim * Math.PI) * 10 * SCALE;
+    ctx.fillStyle = COLORS.birdShade;
+    ctx.beginPath();
+    ctx.ellipse(-BIRD_RADIUS * 0.15, 2 * SCALE - wingLift, BIRD_RADIUS * 0.75, BIRD_RADIUS * 0.45, -0.3, 0, Math.PI * 2);
+    ctx.fill();
+
+    // body
+    ctx.fillStyle = COLORS.bird;
+    ctx.beginPath();
+    ctx.arc(0, 0, BIRD_RADIUS, 0, Math.PI * 2);
+    ctx.fill();
+
+    // belly highlight
+    ctx.fillStyle = COLORS.birdBelly;
+    ctx.beginPath();
+    ctx.arc(-BIRD_RADIUS * 0.2, BIRD_RADIUS * 0.35, BIRD_RADIUS * 0.6, 0, Math.PI * 2);
+    ctx.fill();
+
+    // beak
+    ctx.fillStyle = COLORS.beak;
+    ctx.beginPath();
+    ctx.moveTo(BIRD_RADIUS * 0.6, -BIRD_RADIUS * 0.1);
+    ctx.lineTo(BIRD_RADIUS * 1.5, BIRD_RADIUS * 0.05);
+    ctx.lineTo(BIRD_RADIUS * 0.6, BIRD_RADIUS * 0.35);
+    ctx.closePath();
+    ctx.fill();
+
+    // eye
+    ctx.fillStyle = COLORS.eyeWhite;
+    ctx.beginPath();
+    ctx.arc(BIRD_RADIUS * 0.25, -BIRD_RADIUS * 0.35, BIRD_RADIUS * 0.32, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = COLORS.eyePupil;
+    ctx.beginPath();
+    ctx.arc(BIRD_RADIUS * 0.35, -BIRD_RADIUS * 0.35, BIRD_RADIUS * 0.15, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawScore() {
+    var fontSize = Math.round(52 * SCALE);
+    ctx.font = "bold " + fontSize + "px Arial, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    var text = String(score);
+    var topY = 30 * SCALE + (window.safeTop || 0);
+
+    ctx.fillStyle = COLORS.textShadow;
+    ctx.fillText(text, W / 2 + 2, topY + 2);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(text, W / 2, topY);
+  }
+
+  function drawCenteredText(lines, startY, mainSize) {
+    ctx.textAlign = "center";
+    lines.forEach(function (line, i) {
+      var size = i === 0 ? mainSize : Math.round(mainSize * 0.45);
+      ctx.font = "bold " + size + "px Arial, sans-serif";
+      var y = startY + i * size * 1.3;
+      ctx.fillStyle = COLORS.textShadow;
+      ctx.fillText(line, W / 2 + 2, y + 2);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(line, W / 2, y);
+    });
+  }
+
+  function drawReadyScreen() {
+    ctx.textBaseline = "middle";
+    drawCenteredText(
+      ["Flappy Bird", "Тапни, чтобы начать", "Лучший результат: " + best],
+      H * 0.3,
+      Math.round(46 * SCALE)
+    );
+  }
+
+  function drawGameOverScreen() {
+    ctx.textBaseline = "middle";
+    var isRecord = score >= best && score > 0;
+    var lines = ["Игра окончена", "Счёт: " + score, "Рекорд: " + best];
+    if (isRecord) lines.push("Новый рекорд!");
+    lines.push("Тапни, чтобы сыграть снова");
+    drawCenteredText(lines, H * 0.28, Math.round(44 * SCALE));
+  }
+
+  function render() {
+    drawBackground();
+    for (var i = 0; i < pipes.length; i++) drawPipe(pipes[i]);
+    drawGround();
+    drawBird();
+    drawScore();
+
+    if (state === STATE_READY) drawReadyScreen();
+    if (state === STATE_GAMEOVER) drawGameOverScreen();
+  }
+
+  // ---------------------------------------------------------------------
+  // Main loop — timestamp-based dt keeps physics identical regardless of
+  // the device's screen refresh rate (60 / 90 / 120 / 144 Hz, etc.)
+  // ---------------------------------------------------------------------
+  var lastTime = null;
+  function loop(timestamp) {
+    if (lastTime === null) lastTime = timestamp;
+    var dt = (timestamp - lastTime) / 1000;
+    lastTime = timestamp;
+    // clamp dt to avoid huge jumps (e.g. tab was backgrounded)
+    if (dt > 0.05) dt = 0.05;
+
+    update(dt);
+    render();
+
+    requestAnimationFrame(loop);
+  }
+
+  best = loadBest();
+  resetGame();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
